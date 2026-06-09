@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI Time Matrix</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="app-container">
+
+  <!-- Header -->
+  <header>
+    <h1>⏳ AI Time Matrix</h1>
+    <nav>
+      <button class="view-btn active" data-view="matrix">四象限时间轴</button>
+      <button class="view-btn" data-view="calendar">日历</button>
+      <button id="theme-toggle" class="view-btn" title="切换深色/浅色模式">🌙</button>
+    </nav>
+  </header>
+
+  <!-- Input Panel -->
+  <section class="input-panel">
+    <h2>📥 添加事件</h2>
+    <form id="event-form">
+      <div class="form-row">
+        <div class="form-group">
+          <label for="title">事件名称 *</label>
+          <input type="text" id="title" name="title" placeholder="如：写论文" required>
+        </div>
+        <div class="form-group">
+          <label for="deadline">截止时间 *</label>
+          <input type="datetime-local" id="deadline" name="deadline" required>
+        </div>
+        <div class="form-group">
+          <label for="importance">重要程度 (1-10)</label>
+          <div class="importance-group">
+            <input type="range" id="importance" name="importance" min="1" max="10" value="5">
+            <span id="importance-value">5</span>
+          </div>
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group full-width">
+          <label for="description">描述</label>
+          <input type="text" id="description" name="description" placeholder="补充说明（可选）">
+        </div>
+      </div>
+      <div class="form-row">
+        <button type="submit" class="btn-primary">➕ 添加事件</button>
+      </div>
+    </form>
+
+    <!-- Structured paste area -->
+    <details class="paste-area">
+      <summary>📋 批量粘贴（结构化文本 / Markdown 表格）</summary>
+      <textarea id="paste-area" rows="4" placeholder="事件：写论文；截止时间：2026-06-15 17:00；重要程度：10/10；描述：把正文丰富"></textarea>
+      <button id="parse-btn" class="btn-secondary">📄 解析并添加</button>
+      <div id="parse-result" class="parse-result"></div>
+    </details>
+
+    <div id="form-feedback" class="feedback"></div>
+  </section>
+
+  <!-- View Container -->
+  <section class="view-container">
+    <iframe id="view-frame" src="matrix.html"></iframe>
+  </section>
+
+</div>
+
+<script>
+// ── Set default deadline to tomorrow 18:00 ──
+(function() {
+  const now = new Date();
+  now.setDate(now.getDate() + 1);
+  now.setHours(18, 0, 0, 0);
+  const pad = n => String(n).padStart(2, '0');
+  const dl = document.getElementById('deadline');
+  dl.value = now.getFullYear() + '-' + pad(now.getMonth()+1) + '-' + pad(now.getDate())
+    + 'T' + pad(now.getHours()) + ':' + pad(now.getMinutes());
+})();
+
+// ── Importance slider ──
+document.getElementById('importance').addEventListener('input', function() {
+  document.getElementById('importance-value').textContent = this.value;
+});
+
+// ── View switcher ──
+document.querySelectorAll('.view-btn').forEach(btn => {
+  btn.addEventListener('click', function() {
+    document.querySelectorAll('.view-btn').forEach(b => b.classList.remove('active'));
+    this.classList.add('active');
+    const view = this.dataset.view;
+    document.getElementById('view-frame').src = view + '.html';
+  });
+});
+
+// ── Submit single event ──
+document.getElementById('event-form').addEventListener('submit', async function(e) {
+  e.preventDefault();
+  const data = {
+    title: document.getElementById('title').value.trim(),
+    deadline: new Date(document.getElementById('deadline').value).toISOString(),
+    importance: parseInt(document.getElementById('importance').value),
+    description: document.getElementById('description').value.trim(),
+    source: 'form'
+  };
+  if (!data.title || !data.deadline) {
+    showFeedback('请填写事件名称和截止时间', 'error');
+    return;
+  }
+  try {
+    const res = await fetch('/api/events', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(data)
+    });
+    if (res.ok) {
+      showFeedback('✅ 事件已添加: ' + data.title, 'success');
+      this.reset();
+      refreshFrame();
+    } else {
+      const err = await res.json();
+      showFeedback('❌ ' + (err.error || '添加失败'), 'error');
+    }
+  } catch (err) {
+    showFeedback('❌ 网络错误: ' + err.message, 'error');
+  }
+});
+
+// ── Parse structured text ──
+document.getElementById('parse-btn').addEventListener('click', async function() {
+  const text = document.getElementById('paste-area').value.trim();
+  if (!text) { showFeedback('请粘贴内容', 'error'); return; }
+  const events = parseStructuredText(text);
+  if (events.length === 0) { showFeedback('❌ 未能解析出有效事件', 'error'); return; }
+
+  let success = 0, fail = 0;
+  for (const ev of events) {
+    try {
+      const res = await fetch('/api/events', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(ev)
+      });
+      if (res.ok) success++; else fail++;
+    } catch { fail++; }
+  }
+  showFeedback(`✅ 成功添加 ${success} 个事件${fail ? '，' + fail + ' 个失败' : ''}`, success > 0 ? 'success' : 'error');
+  if (success > 0) refreshFrame();
+});
+
+function parseStructuredText(text) {
+  // Support 3 formats:
+  // 1. "事件：xxx；截止时间：xxx；重要程度：x/10；描述：xxx"
+  // 2. Markdown table rows
+  // 3. JSON array
+
+  // Try JSON first
+  try {
+    const arr = JSON.parse(text);
+    if (Array.isArray(arr)) return arr;
+  } catch {}
+
+  const events = [];
+
+  // Try line-by-line structured format
+  const lines = text.split('\n').filter(l => l.trim());
+  for (const line of lines) {
+    if (/^\|/.test(line)) continue; // skip markdown header/separator
+    const ev = parseOneLine(line);
+    if (ev) events.push(ev);
+  }
+
+  return events;
+}
+
+function parseOneLine(line) {
+  // Match: 事件：xxx；截止时间：xxx；重要程度：x/10；描述：xxx
+  const patterns = [
+    // Format 1: 事件：xxx；截止时间：xxx；重要程度：x/10；描述：xxx
+    /事件[：:]\s*(.+?)\s*[；;]\s*截止时间[：:]\s*(.+?)\s*[；;]\s*重要程度[：:]\s*(\d+)\s*(?:\/10)?\s*(?:[；;]|$)/,
+    // Format 2: markdown table: | 写论文 | 2026-06-15 | 10 | 描述 |
+    /\|\s*(.+?)\s*\|\s*(.+?)\s*\|\s*(\d+)\s*\|/,
+  ];
+
+  for (const re of patterns) {
+    const m = line.match(re);
+    if (m) {
+      return {
+        title: m[1].trim(),
+        deadline: normalizeDeadline(m[2].trim()),
+        importance: parseInt(m[3]),
+        description: '',
+        source: 'batch'
+      };
+    }
+  }
+  return null;
+}
+
+function normalizeDeadline(str) {
+  // Accept various date formats
+  const d = new Date(str);
+  if (!isNaN(d.getTime())) return d.toISOString();
+  // Try "2026-06-15 17:00" (no T)
+  const s = str.replace(/\s+/, 'T');
+  const d2 = new Date(s);
+  if (!isNaN(d2.getTime())) return d2.toISOString();
+  return new Date().toISOString(); // fallback
+}
+
+// ── Helpers ──
+function showFeedback(msg, type) {
+  const el = document.getElementById('form-feedback');
+  el.textContent = msg;
+  el.className = 'feedback ' + (type || '');
+  setTimeout(() => el.className = 'feedback', 4000);
+}
+
+function refreshFrame() {
+  const frame = document.getElementById('view-frame');
+  frame.src = frame.src;
+}
+
+// ── Theme toggle (dark/light) ──
+(function() {
+  const btn = document.getElementById('theme-toggle');
+  const saved = localStorage.getItem('ai-time-matrix-theme');
+  if (saved === 'light') document.body.classList.add('light-theme');
+  if (saved === 'light') btn.textContent = '☀️';
+  btn.addEventListener('click', function() {
+    const isLight = document.body.classList.toggle('light-theme');
+    btn.textContent = isLight ? '☀️' : '🌙';
+    localStorage.setItem('ai-time-matrix-theme', isLight ? 'light' : 'dark');
+  });
+})();
+</script>
+</body>
+</html>
